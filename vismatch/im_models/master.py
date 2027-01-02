@@ -74,10 +74,15 @@ class Mast3rMatcher(BaseMatcher):
 
         valid_matches = valid_matches_im0 & valid_matches_im1
         mkpts0, mkpts1 = matches_im0[valid_matches], matches_im1[valid_matches]
+
+        # confidence of a match: the lower of the two confidences (>= 1) predicted at its endpoints
+        conf0, conf1 = pred1["conf"].squeeze(0).cpu().numpy(), pred2["conf"].squeeze(0).cpu().numpy()
+        mconf = np.minimum(conf0[mkpts0[:, 1], mkpts0[:, 0]], conf1[mkpts1[:, 1], mkpts1[:, 0]])
+
         # duster sometimes requires reshaping an image to fit vit patch size evenly, so we need to
         # rescale kpts to the original img
         H0, W0, H1, W1 = *img0.shape[-2:], *img1.shape[-2:]
         mkpts0 = self.rescale_coords(mkpts0, *img0_orig_shape, H0, W0)
         mkpts1 = self.rescale_coords(mkpts1, *img1_orig_shape, H1, W1)
 
-        return mkpts0, mkpts1, None, None, None, None, None
+        return mkpts0, mkpts1, None, None, None, None, mconf
