@@ -25,6 +25,10 @@ Sandboxes are entered automatically at the only three points where third-party c
 3. matcher ``_forward`` -- same, covering inference-time lazy imports and direct inner
    ``_forward`` calls (EnsembleMatcher, Keypt2SubpxMatcher).
 
+Checking every loaded module on each swap costs milliseconds (tens of them on embedded CPUs), so a
+sandbox remembers its last swap and repeats it while ``sys.modules`` and ``sys.path`` are unchanged.
+Any difference, and any nested window, goes through the full check again.
+
 Entries nest LIFO, so wrappers that build other wrappers work without special cases. Windows from
 different threads are serialized by a process-wide lock; threads outside vismatch that import
 contested top-level names exactly while a window is open can still mis-resolve them, so avoid
@@ -34,6 +38,7 @@ import-heavy background threads during matcher calls.
 import functools
 import importlib.abc
 import importlib.machinery
+import operator
 import os
 import sys
 import threading
@@ -125,6 +130,17 @@ def _importable_names(paths) -> set[str]:
     return names
 
 
+def _snapshot(prefixes: tuple[str, ...]) -> tuple:
+    """Everything a swap depends on, apart from the sandbox's own state."""
+    return prefixes, list(sys.path), list(sys.modules), list(sys.modules.values())
+
+
+def _unchanged(snapshot: tuple, prefixes: tuple[str, ...]) -> bool:
+    """Whether the interpreter still is in the state recorded by ``_snapshot``."""
+    *names, modules = _snapshot(prefixes)
+    return list(snapshot[:3]) == names and all(map(operator.is_, snapshot[3], modules))
+
+
 class ImportSandbox:
     """Context manager that virtualizes ``sys.path`` and ``sys.modules`` for one wrapper module.
 
@@ -145,6 +161,7 @@ class ImportSandbox:
         self.key = key
         self.paths: list[str] = []  # registered third-party dirs, in add_to_path() order
         self.modules: dict = {}  # parked {name: module} while the sandbox is inactive
+        self._replay: dict | None = None  # frame of the last outermost swap, reusable while nothing changed
 
     @classmethod
     def get(cls, key: str) -> "ImportSandbox":
@@ -210,7 +227,19 @@ class ImportSandbox:
                 ImportSandbox._stack.append((self, None))  # re-entrant: our world is already installed
                 return self
             prefixes = _isolation_prefixes()
+            outermost = not ImportSandbox._stack
+            frame = self._replay
+            if outermost and frame and frame["paths"] == self.paths and _unchanged(frame["outside"], prefixes):
+                for name in (*frame["parked"], *frame["displaced"]):
+                    del sys.modules[name]
+                sys.modules.update(self.modules)
+                self.modules = {}
+                sys.path[:] = frame["path_snapshot"]
+                ImportSandbox._stack.append((self, frame))
+                return self
             frame = {"parked": {}, "displaced": {}, "removed_paths": [], "path_snapshot": []}
+            if outermost:
+                frame.update(outside=_snapshot(prefixes), paths=list(self.paths), installed=self.modules)
             # Park every sandboxed module currently visible: they belong to the suspended sandbox
             # (when nesting) or are pre-sandbox leftovers; either way they must not resolve in here.
             for name, module in list(sys.modules.items()):
@@ -235,6 +264,9 @@ class ImportSandbox:
             sys.modules.update(self.modules)
             self.modules = {}
             frame["path_snapshot"] = list(sys.path)
+            if outermost:
+                frame["inside"] = _snapshot(prefixes)
+                self._replay = frame
             ImportSandbox._stack.append((self, frame))
             return self
         except BaseException:
@@ -249,6 +281,15 @@ class ImportSandbox:
             if frame is None:
                 return False
             prefixes = _isolation_prefixes()
+            if frame is self._replay and _unchanged(frame["inside"], prefixes):
+                for name in frame["installed"]:
+                    del sys.modules[name]
+                self.modules = frame["installed"]
+                sys.path[:] = frame["outside"][1]
+                sys.modules.update(frame["displaced"])
+                sys.modules.update(frame["parked"])
+                return False
+            self._replay = None  # our modules or paths may change below
             # Pocket everything sandboxed: whatever ran in here imported it, or __enter__ installed it.
             for name, module in list(sys.modules.items()):
                 if _is_sandboxed_module(module, prefixes):

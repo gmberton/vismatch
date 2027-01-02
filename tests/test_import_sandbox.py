@@ -11,7 +11,8 @@ sandbox-owned via ``_EXTRA_PREFIXES``:
 - namespace-only sandbox dirs do NOT shelve user modules (PEP 420 makes that futile);
 - windows nest LIFO and are re-entrant; exceptions inside a window restore everything;
 - sys.path entries appended by code running inside a window are adopted by that sandbox;
-- concurrent windows from different threads are serialized, not interleaved.
+- concurrent windows from different threads are serialized, not interleaved;
+- an unchanged swap is repeated without checking every module, and any change brings the check back.
 """
 
 import importlib
@@ -212,3 +213,116 @@ def test_concurrent_windows_are_serialized(tmp_path):
         t.join()
     assert not errors, errors
     assert_outside_clean(tmp_path)
+
+
+@pytest.fixture
+def full_checks(monkeypatch):
+    """Names of the modules inspected so far; stays empty while swaps are repeated from the last one."""
+    checked = []
+    original = import_sandbox._is_sandboxed_module
+
+    def spy(module, prefixes):
+        checked.append(getattr(module, "__name__", None))
+        return original(module, prefixes)
+
+    monkeypatch.setattr(import_sandbox, "_is_sandboxed_module", spy)
+    return checked
+
+
+def settle(sandbox, full_checks, name=PKG):
+    """Use *sandbox* until its swaps are repeated, and return its module."""
+    for _ in range(4):
+        full_checks.clear()
+        with sandbox:
+            module = importlib.import_module(name)
+    assert not full_checks, "an unchanged swap still checks every module"
+    return module
+
+
+def test_unchanged_swap_is_repeated(tmp_path, full_checks):
+    import_sandbox._EXTRA_PREFIXES[:] = [str(tmp_path / "repo_a")]
+    sys.path.insert(0, str(make_provider(tmp_path / "user", PKG, "user")))
+    user_mod = importlib.import_module(PKG)
+    sandbox_a = sandbox_for(tmp_path, "a", make_provider(tmp_path / "repo_a", PKG, "A"))
+    mod_a = settle(sandbox_a, full_checks)
+
+    outside, path = dict(sys.modules), list(sys.path)
+    with sandbox_a:
+        assert sys.modules[PKG] is mod_a
+        assert sys.path[0] == str(tmp_path / "repo_a")
+    assert not full_checks
+    assert sys.modules == outside and sys.path == path
+    assert sys.modules[PKG] is user_mod
+    import_sandbox._EXTRA_PREFIXES.append(str(tmp_path))
+
+
+def test_module_loaded_during_repeated_swap_is_pocketed(tmp_path, full_checks):
+    repo = make_provider(tmp_path / "repo_a", PKG, "A")
+    make_provider(repo, "vmtest_lazy", "lazy")
+    sandbox_a = sandbox_for(tmp_path, "a", repo)
+    settle(sandbox_a, full_checks)
+
+    with sandbox_a:
+        lazy = importlib.import_module("vmtest_lazy")
+    assert full_checks
+    assert_outside_clean(tmp_path)
+    with sandbox_a:
+        assert sys.modules["vmtest_lazy"] is lazy
+    assert_outside_clean(tmp_path)
+
+
+def test_user_module_loaded_between_swaps_is_shelved(tmp_path, full_checks):
+    import_sandbox._EXTRA_PREFIXES[:] = [str(tmp_path / "repo_a")]
+    sys.path.append(str(make_provider(tmp_path / "user", PKG, "user")))
+    sandbox_a = sandbox_for(tmp_path, "a", make_provider(tmp_path / "repo_a", PKG, "A"))
+    mod_a = settle(sandbox_a, full_checks)
+
+    user_mod = importlib.import_module(PKG)
+    assert user_mod.MARK == "user"
+    with sandbox_a:
+        assert sys.modules[PKG] is mod_a
+    assert full_checks
+    assert sys.modules[PKG] is user_mod
+    import_sandbox._EXTRA_PREFIXES.append(str(tmp_path))
+
+
+def test_alternating_and_nested_sandboxes_after_repeated_swaps(tmp_path, full_checks):
+    sandbox_a = sandbox_for(tmp_path, "a", make_provider(tmp_path / "repo_a", PKG, "A"))
+    sandbox_b = sandbox_for(tmp_path, "b", make_provider(tmp_path / "repo_b", PKG, "B"))
+    mod_a, mod_b = settle(sandbox_a, full_checks), settle(sandbox_b, full_checks)
+
+    for _ in range(3):
+        for outer, inner, mod_outer, mod_inner in (
+            (sandbox_a, sandbox_b, mod_a, mod_b),
+            (sandbox_b, sandbox_a, mod_b, mod_a),
+        ):
+            with outer:
+                assert sys.modules[PKG] is mod_outer
+            assert_outside_clean(tmp_path)
+            with outer:
+                with inner:
+                    assert sys.modules[PKG] is mod_inner
+                    with outer:  # the outer sandbox's modules are parked with its suspended window
+                        pass
+                assert sys.modules[PKG] is mod_outer
+            assert_outside_clean(tmp_path)
+
+
+def test_exception_during_repeated_swap_restores_everything(tmp_path, full_checks):
+    repo = make_provider(tmp_path / "repo_a", PKG, "A")
+    make_provider(repo, "vmtest_lazy", "lazy")
+    sandbox_a = sandbox_for(tmp_path, "a", repo)
+    mod_a = settle(sandbox_a, full_checks)
+
+    path_before = list(sys.path)
+    for load_more in (False, True):
+        with pytest.raises(RuntimeError, match="boom"):
+            with sandbox_a:
+                if load_more:
+                    importlib.import_module("vmtest_lazy")
+                    sys.path.append(str(repo / "extra"))
+                raise RuntimeError("boom")
+        assert list(sys.path) == path_before
+        assert_outside_clean(tmp_path)
+    with sandbox_a:
+        assert sys.modules[PKG] is mod_a and "vmtest_lazy" in sys.modules
